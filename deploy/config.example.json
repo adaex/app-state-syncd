@@ -1,0 +1,18 @@
+{
+  "listen": "0.0.0.0:13346",
+  "data_dir": "/var/lib/app-state-syncd",
+  "tls": {
+    "cert_file": "/etc/app-state-syncd/cert.pem",
+    "key_file": "/etc/app-state-syncd/key.pem"
+  },
+  "auth_fail_limit": 30,
+  "auth_fail_window_sec": 300,
+  "namespaces": {
+    "example-app": {
+      "tokens": ["replace-with-random-hex-token-at-least-32-chars"],
+      "max_body_bytes": 2097152,
+      "max_snapshots": 20,
+      "max_log_events": 10000
+    }
+  }
+}

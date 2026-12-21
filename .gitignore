@@ -1,0 +1,8 @@
+dist/
+*.out
+*.test
+.DS_Store
+config.json
+*.pem
+*.key
+*.crt
