@@ -76,8 +76,8 @@ func TestStealthAuthAndDynamicNamespace(t *testing.T) {
 	for _, path := range []string{"/", "/v1/health", "/v1/kv/app/state"} {
 		resp := doReq(t, http.MethodGet, ts.URL+path, "", nil, nil)
 		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusNotFound || resp.Header.Get("X-Error") != "" {
-			t.Fatalf("unauthenticated %s expected stealth 404, got %d err=%q", path, resp.StatusCode, resp.Header.Get("X-Error"))
+		if resp.StatusCode != http.StatusNotFound || resp.Header.Get("X-Error") != "" || resp.Header.Get("Cache-Control") != "" {
+			t.Fatalf("unauthenticated %s expected stealth 404, got %d err=%q cc=%q", path, resp.StatusCode, resp.Header.Get("X-Error"), resp.Header.Get("Cache-Control"))
 		}
 	}
 
@@ -104,7 +104,7 @@ func TestStealthAuthAndDynamicNamespace(t *testing.T) {
 }
 
 func TestKVEndToEndCASAndBodyLimit(t *testing.T) {
-	_, ts := newTestServer(t)
+	srv, ts := newTestServer(t)
 	url := ts.URL + "/v1/kv/demo/state"
 
 	// Missing key returns 404 + X-Error: not_found
@@ -131,11 +131,28 @@ func TestKVEndToEndCASAndBodyLimit(t *testing.T) {
 	}
 	etag1 := r.Header.Get("ETag")
 
-	// GET with matching If-None-Match -> 304
-	r = doReq(t, http.MethodGet, url, testToken, nil, map[string]string{"If-None-Match": etag1})
+	// GET with matching If-None-Match (exact, weak, comma-separated, unquoted) -> 304
+	unquoted1 := strings.Trim(etag1, `"`)
+	for _, inm := range []string{etag1, "W/" + etag1, `"0-other", ` + etag1, unquoted1} {
+		r = doReq(t, http.MethodGet, url, testToken, nil, map[string]string{"If-None-Match": inm})
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusNotModified {
+			t.Fatalf("If-None-Match=%s expected 304, got %d", inm, r.StatusCode)
+		}
+	}
+
+	// Orphaned meta.json without current.bin must return 404 even with matching If-None-Match
+	orphDir := filepath.Join(srv.cfg.DataDir, "kv", "demo", "orphaned")
+	if err := os.MkdirAll(orphDir, 0o700); err != nil {
+		t.Fatalf("mkdir orphan: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(orphDir, "meta.json"), []byte(`{"namespace":"demo","key":"orphaned","revision":1,"etag":"\"1-abcd\""}`), 0o600); err != nil {
+		t.Fatalf("write orphan meta: %v", err)
+	}
+	r = doReq(t, http.MethodGet, ts.URL+"/v1/kv/demo/orphaned", testToken, nil, map[string]string{"If-None-Match": `"1-abcd"`})
 	_ = r.Body.Close()
-	if r.StatusCode != http.StatusNotModified {
-		t.Fatalf("expected 304, got %d", r.StatusCode)
+	if r.StatusCode != http.StatusNotFound || r.Header.Get("X-Error") != "not_found" {
+		t.Fatalf("orphaned meta expected 404 not_found, got %d err=%q", r.StatusCode, r.Header.Get("X-Error"))
 	}
 
 	// Update with valid If-Match

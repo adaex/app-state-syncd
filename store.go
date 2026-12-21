@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,7 +28,7 @@ var (
 )
 
 func isValidIdentifier(s string) bool {
-	return validNameRe.MatchString(s) && s != "." && s != ".." && !strings.Contains(s, "..")
+	return validNameRe.MatchString(s) && !strings.Contains(s, "..")
 }
 
 type KVMeta struct {
@@ -83,11 +84,7 @@ func (s *KVStore) readMetaUnlocked(dir string) (*KVMeta, error) {
 	return &m, nil
 }
 
-func (s *KVStore) readCurrentUnlocked(dir string) ([]byte, *KVMeta, error) {
-	meta, err := s.readMetaUnlocked(dir)
-	if err != nil {
-		return nil, nil, err
-	}
+func (s *KVStore) readDataUnlocked(dir string, meta *KVMeta) ([]byte, *KVMeta, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "current.bin"))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -106,16 +103,20 @@ func (s *KVStore) GetIfModified(ns, key, ifNoneMatch string) ([]byte, *KVMeta, e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if inm := strings.TrimSpace(ifNoneMatch); inm != "" {
-		meta, err := s.readMetaUnlocked(dir)
-		if err != nil {
+	meta, err := s.readMetaUnlocked(dir)
+	if err != nil {
+		return nil, nil, err
+	}
+	if inm := strings.TrimSpace(ifNoneMatch); inm != "" && etagMatches(inm, meta) {
+		if _, err := os.Stat(filepath.Join(dir, "current.bin")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, meta, errNotFound
+			}
 			return nil, nil, err
 		}
-		if etagMatches(inm, meta) {
-			return nil, meta, errNotModified
-		}
+		return nil, meta, errNotModified
 	}
-	return s.readCurrentUnlocked(dir)
+	return s.readDataUnlocked(dir, meta)
 }
 
 // Put writes a new value with optional CAS preconditions.
@@ -129,24 +130,40 @@ func (s *KVStore) Put(ns, key string, data []byte, opts PutOptions) (*KVMeta, []
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	existingData, existingMeta, readErr := s.readCurrentUnlocked(dir)
-	if readErr != nil && !errors.Is(readErr, errNotFound) {
-		return nil, nil, nil, readErr
+	currentPath := filepath.Join(dir, "current.bin")
+	existingMeta, metaErr := s.readMetaUnlocked(dir)
+	if metaErr != nil && !errors.Is(metaErr, errNotFound) {
+		return nil, nil, nil, metaErr
 	}
-	hasLive := readErr == nil
+	hasLive := false
+	if metaErr == nil {
+		if _, err := os.Stat(currentPath); err == nil {
+			hasLive = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil, err
+		}
+	}
 
 	ifMatch := strings.TrimSpace(opts.IfMatch)
 	ifNoneMatch := strings.TrimSpace(opts.IfNoneMatch)
 
-	if ifNoneMatch != "" && hasLive && etagMatches(ifNoneMatch, existingMeta) {
+	conflict := func() (*KVMeta, []byte, *KVMeta, error) {
+		existingData, _, err := s.readDataUnlocked(dir, existingMeta)
+		if err != nil {
+			return nil, nil, nil, err
+		}
 		return nil, existingData, existingMeta, errPreconditionFailed
+	}
+
+	if ifNoneMatch != "" && hasLive && etagMatches(ifNoneMatch, existingMeta) {
+		return conflict()
 	}
 	if ifMatch != "" {
 		if !hasLive {
 			return nil, nil, nil, errPreconditionFailed
 		}
 		if !etagMatches(ifMatch, existingMeta) {
-			return nil, existingData, existingMeta, errPreconditionFailed
+			return conflict()
 		}
 	}
 
@@ -156,7 +173,7 @@ func (s *KVStore) Put(ns, key string, data []byte, opts PutOptions) (*KVMeta, []
 
 	now := s.nowFn()
 	if hasLive && opts.MaxSnapshots > 0 {
-		_ = archiveHourlySnapshot(filepath.Join(dir, "snapshots"), existingData, opts.MaxSnapshots, now)
+		_ = archiveHourlySnapshot(filepath.Join(dir, "snapshots"), currentPath, opts.MaxSnapshots, now)
 	}
 
 	var nextRev uint64 = 1
@@ -181,7 +198,7 @@ func (s *KVStore) Put(ns, key string, data []byte, opts PutOptions) (*KVMeta, []
 		UpdatedAt:   now.UnixMilli(),
 	}
 
-	if err := writeFileAtomic(filepath.Join(dir, "current.bin"), data, 0o600); err != nil {
+	if err := writeFileAtomic(currentPath, data, 0o600); err != nil {
 		return nil, nil, nil, err
 	}
 	metaBytes, err := json.Marshal(newMeta)
@@ -198,21 +215,41 @@ func etagMatches(cond string, meta *KVMeta) bool {
 	if meta == nil {
 		return false
 	}
-	c := strings.TrimSpace(cond)
-	return c == "*" || c == meta.ETag || strings.Trim(c, `"`) == strconv.FormatUint(meta.Revision, 10)
+	revStr := strconv.FormatUint(meta.Revision, 10)
+	unquotedETag := strings.Trim(meta.ETag, `"`)
+	for _, part := range strings.Split(cond, ",") {
+		c := strings.TrimSpace(part)
+		if c == "" {
+			continue
+		}
+		if c == "*" {
+			return true
+		}
+		c = strings.TrimPrefix(c, "W/")
+		if c == meta.ETag || strings.Trim(c, `"`) == unquotedETag || strings.Trim(c, `"`) == revStr {
+			return true
+		}
+	}
+	return false
 }
 
 // archiveHourlySnapshot saves the first overwritten state of each UTC hour
 // (snap-YYYY-MM-DD-HH.bin.gz), keeping up to maxKeep active-hour snapshots.
-func archiveHourlySnapshot(snapDir string, data []byte, maxKeep int, now time.Time) error {
+func archiveHourlySnapshot(snapDir, srcPath string, maxKeep int, now time.Time) error {
 	target := filepath.Join(snapDir, "snap-"+now.UTC().Format("2006-01-02-15")+".bin.gz")
 	if _, err := os.Stat(target); err == nil {
 		return nil
 	}
 
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
 	var compressed bytes.Buffer
 	gz := gzip.NewWriter(&compressed)
-	if _, err := gz.Write(data); err != nil {
+	if _, err := io.Copy(gz, src); err != nil {
 		_ = gz.Close()
 		return err
 	}
