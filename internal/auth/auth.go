@@ -4,7 +4,6 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -24,10 +23,7 @@ func MatchBearer(r *http.Request, allowed []string) bool {
 
 func ExtractBearer(r *http.Request) string {
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
-	if len(hdr) <= 7 {
-		return ""
-	}
-	if !strings.EqualFold(hdr[:7], "Bearer ") {
+	if len(hdr) <= 7 || !strings.EqualFold(hdr[:7], "Bearer ") {
 		return ""
 	}
 	return strings.TrimSpace(hdr[7:])
@@ -124,62 +120,40 @@ func (l *FailLimiter) RecordFailure(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if _, exists := l.buckets[ip]; !exists && len(l.buckets) >= maxTrackedIPs {
+	if b, ok := l.buckets[ip]; ok {
+		if now.After(b.resetAt) {
+			b.count = 1
+			b.resetAt = now.Add(l.window)
+		} else {
+			b.count++
+		}
+		return
+	}
+
+	if len(l.buckets) >= maxTrackedIPs {
 		for k, b := range l.buckets {
 			if now.After(b.resetAt) {
 				delete(l.buckets, k)
 			}
 		}
+		// Still full: evict non-blocked entries first so active bans survive IP sprays.
 		if len(l.buckets) >= maxTrackedIPs {
-			l.evictLowestPriorityLocked(maxTrackedIPs / 8)
+			for k, b := range l.buckets {
+				if b.count < l.limit {
+					delete(l.buckets, k)
+					if len(l.buckets) < maxTrackedIPs/2 {
+						break
+					}
+				}
+			}
+		}
+		if len(l.buckets) >= maxTrackedIPs {
+			return
 		}
 	}
 
-	b, ok := l.buckets[ip]
-	if !ok || now.After(b.resetAt) {
-		l.buckets[ip] = &failBucket{
-			count:   1,
-			resetAt: now.Add(l.window),
-		}
-		return
-	}
-	b.count++
-}
-
-// evictLowestPriorityLocked drops up to n entries, preferring non-blocked IPs
-// with the smallest failure count and earliest expiry so active bans survive IP spray.
-func (l *FailLimiter) evictLowestPriorityLocked(n int) {
-	if n <= 0 || len(l.buckets) == 0 {
-		return
-	}
-	type candidate struct {
-		ip      string
-		blocked bool
-		count   int
-		resetAt time.Time
-	}
-	cands := make([]candidate, 0, len(l.buckets))
-	for k, b := range l.buckets {
-		cands = append(cands, candidate{
-			ip:      k,
-			blocked: b.count >= l.limit,
-			count:   b.count,
-			resetAt: b.resetAt,
-		})
-	}
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].blocked != cands[j].blocked {
-			return !cands[i].blocked
-		}
-		if cands[i].count != cands[j].count {
-			return cands[i].count < cands[j].count
-		}
-		return cands[i].resetAt.Before(cands[j].resetAt)
-	})
-	if n > len(cands) {
-		n = len(cands)
-	}
-	for i := 0; i < n; i++ {
-		delete(l.buckets, cands[i].ip)
+	l.buckets[ip] = &failBucket{
+		count:   1,
+		resetAt: now.Add(l.window),
 	}
 }

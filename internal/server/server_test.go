@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -16,6 +15,13 @@ import (
 
 	"github.com/adaex/app-state-syncd/internal/config"
 	"github.com/adaex/app-state-syncd/internal/tlsutil"
+)
+
+const (
+	masterTok = "master-secret-token-000000"
+	alphaTok  = "alpha-secret-token-123456"
+	betaTok   = "beta-secret-token-987654"
+	proxyTok  = "proxy-secret-token-555555"
 )
 
 func newTestServer(t *testing.T, failLimit int) (*Server, *httptest.Server, *config.Config) {
@@ -41,24 +47,24 @@ func newTestServer(t *testing.T, failLimit int) (*Server, *httptest.Server, *con
 		Listen:          "127.0.0.1:0",
 		DataDir:         filepath.Join(dir, "data"),
 		TLS:             config.TLSConfig{CertFile: certFile, KeyFile: keyFile},
+		Tokens:          []string{masterTok},
 		AuthFailLimit:   failLimit,
 		AuthFailWindowS: 60,
 		Namespaces: map[string]config.NamespaceConfig{
 			"alpha": {
-				Tokens:       []string{"alpha-secret-token-123456"},
+				Tokens:       []string{alphaTok},
 				MaxBodyBytes: 1024,
 				MaxSnapshots: 5,
-				MaxLogEvents: 100,
 			},
 			"beta": {
-				Tokens:       []string{"beta-secret-token-987654"},
+				Tokens:       []string{betaTok},
 				MaxBodyBytes: 1024,
 			},
 		},
 		Proxies: map[string]config.ProxyConfig{
 			"tool": {
 				Upstream: upstream.URL,
-				Tokens:   []string{"proxy-secret-token-555555"},
+				Tokens:   []string{proxyTok},
 			},
 		},
 	}
@@ -95,11 +101,11 @@ func doReq(t *testing.T, method, url, token string, body []byte, headers map[str
 	return resp
 }
 
-func TestStealthAuthAndNamespaceIsolation(t *testing.T) {
+func TestStealthAuthGlobalAndScopedTokens(t *testing.T) {
 	_, ts, _ := newTestServer(t, 30)
 
 	// Unauthenticated requests return stealth 404 without leaking JSON errors
-	for _, path := range []string{"/", "/v1/health", "/v1/kv/alpha/state", "/v1/log/alpha/events", "/proxy/tool/ping"} {
+	for _, path := range []string{"/", "/v1/health", "/v1/kv/alpha/state", "/v1/kv/dynamic-app/state", "/proxy/tool/ping"} {
 		resp := doReq(t, http.MethodGet, ts.URL+path, "", nil, nil)
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusNotFound {
@@ -110,42 +116,60 @@ func TestStealthAuthAndNamespaceIsolation(t *testing.T) {
 		}
 	}
 
-	// Cross-namespace token must be rejected with 404
-	resp := doReq(t, http.MethodGet, ts.URL+"/v1/kv/alpha/state", "beta-secret-token-987654", nil, nil)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("cross-namespace token expected 404, got %d", resp.StatusCode)
+	// Cross-namespace and dynamic-namespace access by scoped token must be rejected with 404
+	for _, path := range []string{"/v1/kv/alpha/state", "/v1/kv/dynamic-app/state"} {
+		resp := doReq(t, http.MethodGet, ts.URL+path, betaTok, nil, nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("scoped token on %s expected 404, got %d", path, resp.StatusCode)
+		}
 	}
 
-	// Valid token passes /v1/health
-	resp = doReq(t, http.MethodGet, ts.URL+"/v1/health", "alpha-secret-token-123456", nil, nil)
+	// Top-level master token can access any valid dynamic namespace without pre-registration
+	resp := doReq(t, http.MethodPut, ts.URL+"/v1/kv/dynamic-app/state", masterTok, []byte(`{"ok":true}`), map[string]string{
+		"If-None-Match": "*",
+	})
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("health expected 200, got %d", resp.StatusCode)
+		t.Fatalf("master token dynamic namespace put expected 200, got %d", resp.StatusCode)
+	}
+	resp = doReq(t, http.MethodGet, ts.URL+"/v1/kv/dynamic-app/state", masterTok, nil, nil)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("master token dynamic namespace get failed: status=%d body=%q", resp.StatusCode, body)
+	}
+
+	// Valid tokens pass /v1/health
+	for _, tok := range []string{masterTok, alphaTok} {
+		resp = doReq(t, http.MethodGet, ts.URL+"/v1/health", tok, nil, nil)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("health expected 200, got %d", resp.StatusCode)
+		}
 	}
 }
 
 func TestKVEndToEndAndCASConflictPayload(t *testing.T) {
 	_, ts, _ := newTestServer(t, 30)
-	tok := "alpha-secret-token-123456"
 	url := ts.URL + "/v1/kv/alpha/state"
 
 	// Authenticated missing key returns 404 with X-Error: not_found
-	r := doReq(t, http.MethodGet, url, tok, nil, nil)
+	r := doReq(t, http.MethodGet, url, alphaTok, nil, nil)
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusNotFound || r.Header.Get("X-Error") != "not_found" {
 		t.Fatalf("expected authenticated 404 not_found, got %d err=%q", r.StatusCode, r.Header.Get("X-Error"))
 	}
 
 	// PUT with If-Match on missing key returns 412 with unambiguous X-Error: not_found
-	r = doReq(t, http.MethodPut, url, tok, []byte(`{"ep":0}`), map[string]string{"If-Match": `"1-deadbeef"`})
+	r = doReq(t, http.MethodPut, url, alphaTok, []byte(`{"ep":0}`), map[string]string{"If-Match": `"1-deadbeef"`})
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusPreconditionFailed || r.Header.Get("X-Error") != "not_found" {
 		t.Fatalf("expected missing-key If-Match 412 not_found, got %d err=%q", r.StatusCode, r.Header.Get("X-Error"))
 	}
 
 	// Create with If-None-Match: *
-	r = doReq(t, http.MethodPut, url, tok, []byte(`{"ep":1}`), map[string]string{
+	r = doReq(t, http.MethodPut, url, alphaTok, []byte(`{"ep":1}`), map[string]string{
 		"Content-Type":  "application/json",
 		"If-None-Match": "*",
 	})
@@ -159,14 +183,14 @@ func TestKVEndToEndAndCASConflictPayload(t *testing.T) {
 	}
 
 	// GET with matching If-None-Match -> 304 Not Modified
-	r = doReq(t, http.MethodGet, url, tok, nil, map[string]string{"If-None-Match": etag1})
+	r = doReq(t, http.MethodGet, url, alphaTok, nil, map[string]string{"If-None-Match": etag1})
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusNotModified {
 		t.Fatalf("expected 304, got %d", r.StatusCode)
 	}
 
 	// HEAD returns metadata headers and Content-Length without body
-	r = doReq(t, http.MethodHead, url, tok, nil, nil)
+	r = doReq(t, http.MethodHead, url, alphaTok, nil, nil)
 	headBody, _ := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusOK || r.Header.Get("ETag") != etag1 || r.Header.Get("Content-Length") != "8" || len(headBody) != 0 {
@@ -175,86 +199,51 @@ func TestKVEndToEndAndCASConflictPayload(t *testing.T) {
 	}
 
 	// Update with valid If-Match
-	r = doReq(t, http.MethodPut, url, tok, []byte(`{"ep":2}`), map[string]string{"If-Match": etag1})
+	r = doReq(t, http.MethodPut, url, alphaTok, []byte(`{"ep":2}`), map[string]string{"If-Match": etag1})
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusOK || r.Header.Get("X-Revision") != "2" {
 		t.Fatalf("update failed: status=%d rev=%q", r.StatusCode, r.Header.Get("X-Revision"))
 	}
 
 	// Stale If-Match returns 412 with latest body and revision
-	r = doReq(t, http.MethodPut, url, tok, []byte(`{"ep":99}`), map[string]string{"If-Match": etag1})
+	r = doReq(t, http.MethodPut, url, alphaTok, []byte(`{"ep":99}`), map[string]string{"If-Match": etag1})
 	conflictBody, _ := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusPreconditionFailed || r.Header.Get("X-Revision") != "2" || string(conflictBody) != `{"ep":2}` {
 		t.Fatalf("unexpected 412 response: status=%d rev=%q body=%q", r.StatusCode, r.Header.Get("X-Revision"), conflictBody)
 	}
 
-	// Oversized payload returns 413
+	// Oversized payload respects namespace MaxBodyBytes (1024) even for master token
 	big := bytes.Repeat([]byte("a"), 2048)
-	r = doReq(t, http.MethodPut, url, tok, big, nil)
+	r = doReq(t, http.MethodPut, url, masterTok, big, nil)
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusRequestEntityTooLarge {
 		t.Fatalf("expected 413, got %d", r.StatusCode)
 	}
 }
 
-func TestLogEndpointsAndBatchSemantics(t *testing.T) {
-	_, ts, _ := newTestServer(t, 30)
-	tok := "alpha-secret-token-123456"
-	url := ts.URL + "/v1/log/alpha/audit"
-
-	// Single event that happens to contain an "events" field along with other fields must NOT be unwrapped as batch
-	r := doReq(t, http.MethodPost, url, tok, []byte(`{"kind":"summary","events":[1,2]}`), nil)
-	_ = r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("single post failed: %d", r.StatusCode)
-	}
-
-	// Explicit batch envelope {"events":[...]} appends multiple entries
-	r = doReq(t, http.MethodPost, url, tok, []byte(`{"events":[{"n":1},{"n":2}]}`), nil)
-	_ = r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("batch post failed: %d", r.StatusCode)
-	}
-
-	r = doReq(t, http.MethodGet, url+"?since=0", tok, nil, nil)
-	defer r.Body.Close()
-	var out struct {
-		OK      bool `json:"ok"`
-		LastSeq int  `json:"last_seq"`
-		Events  []struct {
-			Seq  int             `json:"seq"`
-			Data json.RawMessage `json:"data"`
-		} `json:"events"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
-		t.Fatalf("decode log: %v", err)
-	}
-	if !out.OK || out.LastSeq != 3 || len(out.Events) != 3 {
-		t.Fatalf("unexpected log result: %+v", out)
-	}
-}
-
 func TestProxyAndRateLimit(t *testing.T) {
 	srv, ts, cfg := newTestServer(t, 3)
 
-	// Valid proxy request strips prefix, Authorization, spoofed XFF, and preserves upstream Cache-Control
-	r := doReq(t, http.MethodGet, ts.URL+"/proxy/tool/hello/world", "proxy-secret-token-555555", nil, map[string]string{
-		"X-Forwarded-For": "1.2.3.4",
-	})
-	body, _ := io.ReadAll(r.Body)
-	_ = r.Body.Close()
-	if r.StatusCode != http.StatusOK || string(body) != "proxied-ok" {
-		t.Fatalf("proxy failed: %d %q", r.StatusCode, body)
-	}
-	if r.Header.Get("X-Upstream-Path") != "/hello/world" || r.Header.Get("X-Upstream-Auth") != "" {
-		t.Fatalf("unexpected proxy headers: path=%q auth=%q", r.Header.Get("X-Upstream-Path"), r.Header.Get("X-Upstream-Auth"))
-	}
-	if strings.Contains(r.Header.Get("X-Upstream-XFF"), "1.2.3.4") {
-		t.Fatalf("spoofed X-Forwarded-For leaked to upstream: %q", r.Header.Get("X-Upstream-XFF"))
-	}
-	if cc := r.Header.Values("Cache-Control"); len(cc) != 1 || cc[0] != "public, max-age=60" {
-		t.Fatalf("proxy polluted upstream Cache-Control: %v", cc)
+	// Both proxy-scoped token and master token can access declared proxy
+	for _, tok := range []string{proxyTok, masterTok} {
+		r := doReq(t, http.MethodGet, ts.URL+"/proxy/tool/hello/world", tok, nil, map[string]string{
+			"X-Forwarded-For": "1.2.3.4",
+		})
+		body, _ := io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if r.StatusCode != http.StatusOK || string(body) != "proxied-ok" {
+			t.Fatalf("proxy failed: %d %q", r.StatusCode, body)
+		}
+		if r.Header.Get("X-Upstream-Path") != "/hello/world" || r.Header.Get("X-Upstream-Auth") != "" {
+			t.Fatalf("unexpected proxy headers: path=%q auth=%q", r.Header.Get("X-Upstream-Path"), r.Header.Get("X-Upstream-Auth"))
+		}
+		if strings.Contains(r.Header.Get("X-Upstream-XFF"), "1.2.3.4") {
+			t.Fatalf("spoofed X-Forwarded-For leaked to upstream: %q", r.Header.Get("X-Upstream-XFF"))
+		}
+		if cc := r.Header.Values("Cache-Control"); len(cc) != 1 || cc[0] != "public, max-age=60" {
+			t.Fatalf("proxy polluted upstream Cache-Control: %v", cc)
+		}
 	}
 
 	// Exhaust AuthFailLimit (3) with bad tokens, then even valid token gets stealth 404 until window expires
@@ -262,9 +251,8 @@ func TestProxyAndRateLimit(t *testing.T) {
 		bad := doReq(t, http.MethodGet, ts.URL+"/v1/health", "wrong-token-000000000000", nil, nil)
 		_ = bad.Body.Close()
 	}
-	// Reloading config must keep active IP ban intact
 	srv.Reload(cfg)
-	blocked := doReq(t, http.MethodGet, ts.URL+"/v1/health", "alpha-secret-token-123456", nil, nil)
+	blocked := doReq(t, http.MethodGet, ts.URL+"/v1/health", masterTok, nil, nil)
 	_ = blocked.Body.Close()
 	if blocked.StatusCode != http.StatusNotFound {
 		t.Fatalf("expected IP to stay rate-limited with 404 after Reload, got %d", blocked.StatusCode)
@@ -287,11 +275,11 @@ func TestSelfSignedTLSFingerprintPinning(t *testing.T) {
 	cfg := &config.Config{
 		DataDir: filepath.Join(dir, "data"),
 		TLS:     config.TLSConfig{CertFile: certFile, KeyFile: keyFile},
-		Namespaces: map[string]config.NamespaceConfig{
-			"app": {Tokens: []string{"test-pinned-token-123456"}},
-		},
+		Tokens:  []string{"test-pinned-token-123456"},
 	}
-	_ = cfg.NormalizeAndValidate()
+	if err := cfg.NormalizeAndValidate(); err != nil {
+		t.Fatalf("validate cfg: %v", err)
+	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

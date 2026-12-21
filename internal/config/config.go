@@ -14,7 +14,6 @@ const (
 	DefaultListen          = "0.0.0.0:13346"
 	DefaultMaxBodyBytes    = 4 * 1024 * 1024 // 4 MiB
 	DefaultMaxSnapshots    = 20
-	DefaultMaxLogEvents    = 10_000
 	DefaultAuthFailLimit   = 30
 	DefaultAuthFailWindowS = 300
 )
@@ -25,9 +24,10 @@ type Config struct {
 	Listen          string                     `json:"listen"`
 	DataDir         string                     `json:"data_dir"`
 	TLS             TLSConfig                  `json:"tls"`
+	Tokens          []string                   `json:"tokens,omitempty"`
 	AuthFailLimit   int                        `json:"auth_fail_limit,omitempty"`
 	AuthFailWindowS int                        `json:"auth_fail_window_sec,omitempty"`
-	Namespaces      map[string]NamespaceConfig `json:"namespaces"`
+	Namespaces      map[string]NamespaceConfig `json:"namespaces,omitempty"`
 	Proxies         map[string]ProxyConfig     `json:"proxies,omitempty"`
 }
 
@@ -37,33 +37,23 @@ type TLSConfig struct {
 }
 
 type NamespaceConfig struct {
-	Tokens       []string `json:"tokens"`
+	Tokens       []string `json:"tokens,omitempty"`
 	MaxBodyBytes int64    `json:"max_body_bytes,omitempty"`
 	MaxSnapshots int      `json:"max_snapshots,omitempty"`
-	MaxLogEvents int      `json:"max_log_events,omitempty"`
-	AllowKV      *bool    `json:"allow_kv,omitempty"`
-	AllowLog     *bool    `json:"allow_log,omitempty"`
 }
 
 type ProxyConfig struct {
 	Upstream         string   `json:"upstream"`
-	Tokens           []string `json:"tokens"`
+	Tokens           []string `json:"tokens,omitempty"`
 	StripPrefix      *bool    `json:"strip_prefix,omitempty"`
 	PassThroughToken bool     `json:"pass_through_token,omitempty"`
 }
 
-func (n NamespaceConfig) KVEnabled() bool {
-	if n.AllowKV == nil {
-		return true
+func DefaultNamespaceConfig() NamespaceConfig {
+	return NamespaceConfig{
+		MaxBodyBytes: DefaultMaxBodyBytes,
+		MaxSnapshots: DefaultMaxSnapshots,
 	}
-	return *n.AllowKV
-}
-
-func (n NamespaceConfig) LogEnabled() bool {
-	if n.AllowLog == nil {
-		return true
-	}
-	return *n.AllowLog
 }
 
 func (p ProxyConfig) ShouldStripPrefix() bool {
@@ -111,34 +101,42 @@ func (c *Config) NormalizeAndValidate() error {
 	if c.AuthFailWindowS <= 0 {
 		c.AuthFailWindowS = DefaultAuthFailWindowS
 	}
-	if len(c.Namespaces) == 0 && len(c.Proxies) == 0 {
-		return errors.New("at least one namespace or proxy must be configured")
+	if len(c.Tokens) == 0 && len(c.Namespaces) == 0 && len(c.Proxies) == 0 {
+		return errors.New("at least one top-level token, namespace, or proxy must be configured")
 	}
 
-	normalizedNS := make(map[string]NamespaceConfig, len(c.Namespaces))
-	for name, ns := range c.Namespaces {
-		if !IsValidIdentifier(name) {
-			return fmt.Errorf("invalid namespace name %q", name)
-		}
-		cleanTokens, err := validateTokens(ns.Tokens, fmt.Sprintf("namespace %q", name))
+	if len(c.Tokens) > 0 {
+		cleanTokens, err := validateTokens(c.Tokens, "top-level tokens", true)
 		if err != nil {
 			return err
 		}
-		ns.Tokens = cleanTokens
-		if ns.MaxBodyBytes <= 0 {
-			ns.MaxBodyBytes = DefaultMaxBodyBytes
-		}
-		if ns.MaxSnapshots < 0 {
-			ns.MaxSnapshots = 0
-		} else if ns.MaxSnapshots == 0 {
-			ns.MaxSnapshots = DefaultMaxSnapshots
-		}
-		if ns.MaxLogEvents <= 0 {
-			ns.MaxLogEvents = DefaultMaxLogEvents
-		}
-		normalizedNS[name] = ns
+		c.Tokens = cleanTokens
 	}
-	c.Namespaces = normalizedNS
+	hasGlobalTokens := len(c.Tokens) > 0
+
+	if len(c.Namespaces) > 0 {
+		normalizedNS := make(map[string]NamespaceConfig, len(c.Namespaces))
+		for name, ns := range c.Namespaces {
+			if !IsValidIdentifier(name) {
+				return fmt.Errorf("invalid namespace name %q", name)
+			}
+			cleanTokens, err := validateTokens(ns.Tokens, fmt.Sprintf("namespace %q", name), !hasGlobalTokens)
+			if err != nil {
+				return err
+			}
+			ns.Tokens = cleanTokens
+			if ns.MaxBodyBytes <= 0 {
+				ns.MaxBodyBytes = DefaultMaxBodyBytes
+			}
+			if ns.MaxSnapshots < 0 {
+				ns.MaxSnapshots = 0
+			} else if ns.MaxSnapshots == 0 {
+				ns.MaxSnapshots = DefaultMaxSnapshots
+			}
+			normalizedNS[name] = ns
+		}
+		c.Namespaces = normalizedNS
+	}
 
 	if len(c.Proxies) > 0 {
 		normalizedProxies := make(map[string]ProxyConfig, len(c.Proxies))
@@ -154,7 +152,7 @@ func (c *Config) NormalizeAndValidate() error {
 			if host != "127.0.0.1" && host != "::1" && host != "localhost" {
 				return fmt.Errorf("proxy %q upstream must target loopback (got %q)", name, host)
 			}
-			cleanTokens, err := validateTokens(p.Tokens, fmt.Sprintf("proxy %q", name))
+			cleanTokens, err := validateTokens(p.Tokens, fmt.Sprintf("proxy %q", name), !hasGlobalTokens)
 			if err != nil {
 				return err
 			}
@@ -168,9 +166,12 @@ func (c *Config) NormalizeAndValidate() error {
 	return nil
 }
 
-func validateTokens(tokens []string, scope string) ([]string, error) {
+func validateTokens(tokens []string, scope string, required bool) ([]string, error) {
 	if len(tokens) == 0 {
-		return nil, fmt.Errorf("%s must define at least one token", scope)
+		if required {
+			return nil, fmt.Errorf("%s must define at least one token", scope)
+		}
+		return nil, nil
 	}
 	out := make([]string, 0, len(tokens))
 	for _, tok := range tokens {

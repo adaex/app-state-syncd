@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
@@ -47,29 +46,15 @@ type PutOptions struct {
 	MaxSnapshots int
 }
 
-const lockStripes = 64
-
-func stripeIndex(ns, name string) uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(ns))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(name))
-	return h.Sum32() % lockStripes
-}
-
 type KVStore struct {
-	root  string
-	locks [lockStripes]sync.Mutex
+	root string
+	mu   sync.Mutex
 }
 
 func NewKVStore(dataDir string) *KVStore {
 	return &KVStore{
 		root: filepath.Join(dataDir, "kv"),
 	}
-}
-
-func (s *KVStore) keyLock(ns, key string) *sync.Mutex {
-	return &s.locks[stripeIndex(ns, key)]
 }
 
 func (s *KVStore) entryDir(ns, key string) (string, error) {
@@ -123,9 +108,8 @@ func (s *KVStore) GetIfModified(ns, key, ifNoneMatch string) ([]byte, *KVMeta, e
 	if err != nil {
 		return nil, nil, err
 	}
-	mu := s.keyLock(ns, key)
-	mu.Lock()
-	defer mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	if inm := strings.TrimSpace(ifNoneMatch); inm != "" {
 		meta, err := s.readMetaUnlocked(dir)
@@ -147,9 +131,8 @@ func (s *KVStore) Head(ns, key string) (*KVMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	mu := s.keyLock(ns, key)
-	mu.Lock()
-	defer mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	meta, err := s.readMetaUnlocked(dir)
 	if err != nil {
 		return nil, err
@@ -164,6 +147,9 @@ func (s *KVStore) List(ns string) ([]KVMeta, error) {
 	if !config.IsValidIdentifier(ns) {
 		return nil, ErrInvalidKey
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	nsDir := filepath.Join(s.root, ns)
 	entries, err := os.ReadDir(nsDir)
 	if err != nil {
@@ -177,8 +163,8 @@ func (s *KVStore) List(ns string) ([]KVMeta, error) {
 		if !ent.IsDir() || !config.IsValidIdentifier(ent.Name()) {
 			continue
 		}
-		meta, err := s.Head(ns, ent.Name())
-		if err != nil {
+		meta, err := s.readMetaUnlocked(filepath.Join(nsDir, ent.Name()))
+		if err != nil || meta.Deleted {
 			continue
 		}
 		out = append(out, *meta)
@@ -197,9 +183,8 @@ func (s *KVStore) Put(ns, key string, data []byte, opts PutOptions) (*KVMeta, []
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	mu := s.keyLock(ns, key)
-	mu.Lock()
-	defer mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	existingData, existingMeta, readErr := s.readCurrentUnlocked(dir)
 	if readErr != nil && !errors.Is(readErr, ErrNotFound) {
@@ -226,7 +211,6 @@ func (s *KVStore) Put(ns, key string, data []byte, opts PutOptions) (*KVMeta, []
 		return nil, nil, nil, err
 	}
 
-	// Archive previous live snapshot before overwriting.
 	if hasLive && opts.MaxSnapshots > 0 {
 		_ = writeGzipSnapshot(filepath.Join(dir, "snapshots"), existingMeta.Revision, existingData, opts.MaxSnapshots)
 	}
@@ -272,9 +256,8 @@ func (s *KVStore) Delete(ns, key, ifMatch string, maxSnapshots int) (*KVMeta, []
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	mu := s.keyLock(ns, key)
-	mu.Lock()
-	defer mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
 	existingData, existingMeta, err := s.readCurrentUnlocked(dir)
 	if err != nil {
@@ -349,7 +332,6 @@ func writeGzipSnapshot(snapDir string, rev uint64, data []byte, maxKeep int) err
 		return err
 	}
 
-	// Prune old snapshots beyond maxKeep.
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
 		return nil

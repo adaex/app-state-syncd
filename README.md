@@ -4,11 +4,10 @@
 
 ## 核心能力
 
-- **命名空间 + 独立 Token 隔离**：按应用分桶，每个命名空间可配置独立 Bearer Token、请求体上限与快照保留份数，支持 `SIGHUP` 热重载配置与证书
+- **通用主 Token + 可选按命名空间收权**：配置顶层 `tokens` 即可读写任意合法命名空间（自动套用默认 4 MiB / 20 快照配额，接入新个人应用零服务端改动）；需要单独调配额或给外部客户端发单空间受限 Token 时，再按需配置 `namespaces`；支持 `SIGHUP` 热重载配置与证书
 - **版本化文档同步（`/v1/kv/{ns}/{key}`）**：支持 `GET` / `HEAD` / `PUT` / `DELETE`、`ETag` / `X-Revision`、`If-None-Match`（304）与 `If-Match` / `If-None-Match: *` CAS 原子乐观锁（412 直接返回最新内容便于单次往返重合并），原子落盘并自动滚动保留 gzip 快照
-- **只追加事件流（`/v1/log/{ns}/{stream}`）**：支持 `POST` 单条或 `{"events":[...]}` 批量追加、`GET?since=<seq>&limit=<n>` 增量拉取
-- **可选本机反代（`/proxy/{name}/...`）**：按 Token 鉴权转发至 loopback 上游，复用同一 HTTPS 端口
-- **公网隐身边界**：自签 ECDSA TLS（客户端做 SHA-256 指纹固定校验）、未授权静默 `404`、IP 失败限频
+- **可选本机反代（`/proxy/{name}/...`）**：按 Token 鉴权转发至 loopback 上游，复用同一 HTTPS 端口暴露其他本机小服务
+- **公网隐身边界**：自签 ECDSA TLS（客户端做 SHA-256 指纹固定校验）、未授权静默 `404`、按来源 IP 失败限频
 
 ## 快速开始
 

@@ -117,8 +117,8 @@ func runServe(args []string) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		logger.Printf("listening https://%s (namespaces=%d proxies=%d cert_sha256=%s)",
-			cfg.Listen, len(cfg.Namespaces), len(cfg.Proxies), fp)
+		logger.Printf("listening https://%s (tokens=%d namespaces=%d proxies=%d cert_sha256=%s)",
+			cfg.Listen, len(cfg.Tokens), len(cfg.Namespaces), len(cfg.Proxies), fp)
 		if err := httpSrv.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -153,8 +153,8 @@ func runServe(args []string) error {
 				}
 				handler.Reload(nextCfg)
 				nextFP, _ := tlsutil.FingerprintFile(nextCfg.TLS.CertFile)
-				logger.Printf("reloaded config & tls (namespaces=%d proxies=%d cert_sha256=%s)",
-					len(nextCfg.Namespaces), len(nextCfg.Proxies), nextFP)
+				logger.Printf("reloaded config & tls (tokens=%d namespaces=%d proxies=%d cert_sha256=%s)",
+					len(nextCfg.Tokens), len(nextCfg.Namespaces), len(nextCfg.Proxies), nextFP)
 				continue
 			}
 			logger.Printf("received %s, shutting down...", sig)

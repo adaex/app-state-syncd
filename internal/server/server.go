@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -23,7 +22,6 @@ type Server struct {
 	mu      sync.RWMutex
 	cfg     *config.Config
 	kv      *storage.KVStore
-	logs    *storage.LogStore
 	limiter *auth.FailLimiter
 	proxies map[string]*compiledProxy
 	logger  *log.Logger
@@ -40,7 +38,6 @@ func New(cfg *config.Config, logger *log.Logger) *Server {
 	}
 	s := &Server{
 		kv:     storage.NewKVStore(cfg.DataDir),
-		logs:   storage.NewLogStore(cfg.DataDir),
 		logger: logger,
 	}
 	s.applyConfigLocked(cfg)
@@ -52,7 +49,6 @@ func (s *Server) Reload(cfg *config.Config) {
 	defer s.mu.Unlock()
 	if s.cfg == nil || s.cfg.DataDir != cfg.DataDir {
 		s.kv = storage.NewKVStore(cfg.DataDir)
-		s.logs = storage.NewLogStore(cfg.DataDir)
 	}
 	s.applyConfigLocked(cfg)
 }
@@ -96,14 +92,14 @@ func (s *Server) applyConfigLocked(cfg *config.Config) {
 	s.proxies = compiled
 }
 
-func (s *Server) snapshot() (*config.Config, *storage.KVStore, *storage.LogStore, *auth.FailLimiter, map[string]*compiledProxy) {
+func (s *Server) snapshot() (*config.Config, *storage.KVStore, *auth.FailLimiter, map[string]*compiledProxy) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.cfg, s.kv, s.logs, s.limiter, s.proxies
+	return s.cfg, s.kv, s.limiter, s.proxies
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	cfg, kv, logs, limiter, proxies := s.snapshot()
+	cfg, kv, limiter, proxies := s.snapshot()
 	ip := auth.ClientIP(r)
 	if limiter.IsBlocked(ip) {
 		writeStealthNotFound(w)
@@ -111,29 +107,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	path := r.URL.Path
-
 	switch {
 	case path == "/v1/health":
 		setAPIHeaders(w)
 		s.handleHealth(w, r, cfg, limiter, ip)
-		return
 	case strings.HasPrefix(path, "/v1/kv/"):
 		setAPIHeaders(w)
 		s.handleKV(w, r, cfg, kv, limiter, ip)
-		return
-	case strings.HasPrefix(path, "/v1/log/"):
-		setAPIHeaders(w)
-		s.handleLog(w, r, cfg, logs, limiter, ip)
-		return
 	case strings.HasPrefix(path, "/proxy/"):
-		s.handleProxy(w, r, proxies, limiter, ip)
-		return
+		s.handleProxy(w, r, cfg, proxies, limiter, ip)
 	default:
 		if auth.ExtractBearer(r) != "" {
 			limiter.RecordFailure(ip)
 		}
 		writeStealthNotFound(w)
-		return
 	}
 }
 
@@ -156,6 +143,9 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request, cfg *confi
 }
 
 func matchesAnyToken(tok string, cfg *config.Config) bool {
+	if auth.MatchToken(tok, cfg.Tokens) {
+		return true
+	}
 	for _, ns := range cfg.Namespaces {
 		if auth.MatchToken(tok, ns.Tokens) {
 			return true
@@ -173,21 +163,21 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request, cfg *config.Co
 	rest := strings.TrimPrefix(r.URL.Path, "/v1/kv/")
 	rest = strings.TrimSuffix(rest, "/")
 	parts := strings.Split(rest, "/")
-	if len(parts) < 1 || len(parts) > 2 {
+	if len(parts) < 1 || len(parts) > 2 || !config.IsValidIdentifier(parts[0]) {
 		limiter.RecordFailure(ip)
 		writeStealthNotFound(w)
 		return
 	}
 	nsName := parts[0]
-	nsCfg, ok := cfg.Namespaces[nsName]
-	if !ok || !auth.MatchBearer(r, nsCfg.Tokens) {
+	nsCfg, hasNS := cfg.Namespaces[nsName]
+	authorized := auth.MatchBearer(r, cfg.Tokens) || (hasNS && auth.MatchBearer(r, nsCfg.Tokens))
+	if !authorized {
 		limiter.RecordFailure(ip)
 		writeStealthNotFound(w)
 		return
 	}
-	if !nsCfg.KVEnabled() {
-		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "kv_disabled"})
-		return
+	if !hasNS {
+		nsCfg = config.DefaultNamespaceConfig()
 	}
 
 	// List keys in namespace: GET /v1/kv/{ns}
@@ -327,93 +317,7 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request, cfg *config.Co
 	}
 }
 
-func (s *Server) handleLog(w http.ResponseWriter, r *http.Request, cfg *config.Config, logs *storage.LogStore, limiter *auth.FailLimiter, ip string) {
-	rest := strings.TrimPrefix(r.URL.Path, "/v1/log/")
-	rest = strings.TrimSuffix(rest, "/")
-	parts := strings.Split(rest, "/")
-	if len(parts) != 2 {
-		limiter.RecordFailure(ip)
-		writeStealthNotFound(w)
-		return
-	}
-	nsName, stream := parts[0], parts[1]
-	nsCfg, ok := cfg.Namespaces[nsName]
-	if !ok || !auth.MatchBearer(r, nsCfg.Tokens) {
-		limiter.RecordFailure(ip)
-		writeStealthNotFound(w)
-		return
-	}
-	if !nsCfg.LogEnabled() {
-		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "log_disabled"})
-		return
-	}
-	if !config.IsValidIdentifier(stream) {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_stream"})
-		return
-	}
-
-	switch r.Method {
-	case http.MethodGet:
-		var since uint64
-		if rawSince := strings.TrimSpace(r.URL.Query().Get("since")); rawSince != "" {
-			v, err := strconv.ParseUint(rawSince, 10, 64)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_since"})
-				return
-			}
-			since = v
-		}
-		limit := 200
-		if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-			v, err := strconv.Atoi(rawLimit)
-			if err != nil || v <= 0 {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_limit"})
-				return
-			}
-			limit = v
-		}
-		res, err := logs.ReadSince(nsName, stream, since, limit)
-		if err != nil {
-			s.logger.Printf("log read %s/%s error: %v", nsName, stream, err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "storage_error"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":       true,
-			"events":   res.Events,
-			"last_seq": res.LastSeq,
-			"has_more": res.HasMore,
-		})
-
-	case http.MethodPost:
-		body, ok := readBoundedBody(w, r, nsCfg.MaxBodyBytes)
-		if !ok {
-			return
-		}
-		payloads, err := parseLogAppendPayload(body)
-		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
-			return
-		}
-		firstSeq, lastSeq, err := logs.Append(nsName, stream, payloads, nsCfg.MaxLogEvents)
-		if err != nil {
-			s.logger.Printf("log append %s/%s error: %v", nsName, stream, err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "storage_error"})
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":        true,
-			"first_seq": firstSeq,
-			"last_seq":  lastSeq,
-			"appended":  len(payloads),
-		})
-
-	default:
-		w.WriteHeader(http.StatusMethodNotAllowed)
-	}
-}
-
-func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proxies map[string]*compiledProxy, limiter *auth.FailLimiter, ip string) {
+func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, cfg *config.Config, proxies map[string]*compiledProxy, limiter *auth.FailLimiter, ip string) {
 	rest := strings.TrimPrefix(r.URL.Path, "/proxy/")
 	slash := strings.IndexByte(rest, '/')
 	name := rest
@@ -421,7 +325,7 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proxies map
 		name = rest[:slash]
 	}
 	cp, ok := proxies[name]
-	if !ok || !auth.MatchBearer(r, cp.cfg.Tokens) {
+	if !ok || (!auth.MatchBearer(r, cfg.Tokens) && !auth.MatchBearer(r, cp.cfg.Tokens)) {
 		limiter.RecordFailure(ip)
 		writeStealthNotFound(w)
 		return
@@ -447,36 +351,6 @@ func stripURLPrefix(u *url.URL, prefix string) {
 		rt = "/"
 	}
 	u.RawPath = rt
-}
-
-func parseLogAppendPayload(body []byte) ([]json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 {
-		return nil, errors.New("invalid_json")
-	}
-	// Treat {"events": [...]} as a batch envelope only when "events" is the sole top-level key.
-	if trimmed[0] == '{' {
-		var rawMap map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &rawMap); err != nil {
-			return nil, errors.New("invalid_json")
-		}
-		if len(rawMap) == 1 {
-			if evRaw, ok := rawMap["events"]; ok {
-				var list []json.RawMessage
-				if err := json.Unmarshal(evRaw, &list); err == nil {
-					if len(list) == 0 {
-						return nil, errors.New("empty_events")
-					}
-					return list, nil
-				}
-			}
-		}
-		return []json.RawMessage{trimmed}, nil
-	}
-	if !json.Valid(trimmed) {
-		return nil, errors.New("invalid_json")
-	}
-	return []json.RawMessage{trimmed}, nil
 }
 
 func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
