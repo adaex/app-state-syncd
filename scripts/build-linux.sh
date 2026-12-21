@@ -11,7 +11,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
   -trimpath \
   -ldflags="-s -w -X main.version=$VERSION" \
   -o "$OUT" \
-  ./cmd/app-state-syncd
+  .
 
 echo "Built $OUT ($VERSION)"
 ls -lh "$OUT"
