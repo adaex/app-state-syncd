@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/adaex/app-state-syncd/internal/config"
+	"github.com/adaex/app-state-syncd/internal/fsutil"
 )
 
 type LogEvent struct {
@@ -34,7 +36,7 @@ type LogReadResult struct {
 
 type LogStore struct {
 	root  string
-	locks sync.Map // map[string]*sync.Mutex
+	locks [lockStripes]sync.Mutex
 }
 
 func NewLogStore(dataDir string) *LogStore {
@@ -44,13 +46,7 @@ func NewLogStore(dataDir string) *LogStore {
 }
 
 func (s *LogStore) streamLock(ns, stream string) *sync.Mutex {
-	k := ns + "/" + stream
-	if v, ok := s.locks.Load(k); ok {
-		return v.(*sync.Mutex)
-	}
-	mu := &sync.Mutex{}
-	actual, _ := s.locks.LoadOrStore(k, mu)
-	return actual.(*sync.Mutex)
+	return &s.locks[stripeIndex(ns, stream)]
 }
 
 func (s *LogStore) streamDir(ns, stream string) (string, error) {
@@ -101,7 +97,7 @@ func (s *LogStore) Append(ns, stream string, payloads []json.RawMessage, maxEven
 	seq := meta.LastSeq
 	for _, raw := range payloads {
 		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) == 0 || !json.Valid(trimmed) {
+		if len(trimmed) == 0 {
 			return 0, 0, errors.New("invalid json event payload")
 		}
 		seq++
@@ -112,7 +108,7 @@ func (s *LogStore) Append(ns, stream string, payloads []json.RawMessage, maxEven
 		}
 		line, err := json.Marshal(ev)
 		if err != nil {
-			return 0, 0, err
+			return 0, 0, errors.New("invalid json event payload")
 		}
 		buf.Write(line)
 		buf.WriteByte('\n')
@@ -149,7 +145,7 @@ func (s *LogStore) Append(ns, stream string, payloads []json.RawMessage, maxEven
 	if err != nil {
 		return 0, 0, err
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "meta.json"), metaBytes, 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "meta.json"), metaBytes, 0o600); err != nil {
 		return 0, 0, err
 	}
 	return firstSeq, seq, nil
@@ -175,6 +171,13 @@ func (s *LogStore) ReadSince(ns, stream string, sinceSeq uint64, limit int) (*Lo
 	if err != nil {
 		return nil, err
 	}
+	if sinceSeq >= meta.LastSeq {
+		return &LogReadResult{
+			Events:  []LogEvent{},
+			LastSeq: meta.LastSeq,
+			HasMore: false,
+		}, nil
+	}
 
 	eventsPath := filepath.Join(dir, "events.ndjson")
 	f, err := os.Open(eventsPath)
@@ -195,28 +198,37 @@ func (s *LogStore) ReadSince(ns, stream string, sinceSeq uint64, limit int) (*Lo
 		LastSeq: meta.LastSeq,
 	}
 
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			line := bytes.TrimSpace(rawLine)
+			if len(line) > 0 {
+				if sinceSeq > 0 {
+					var hdr struct {
+						Seq uint64 `json:"seq"`
+					}
+					if err := json.Unmarshal(line, &hdr); err != nil || hdr.Seq <= sinceSeq {
+						goto nextLine
+					}
+				}
+				var ev LogEvent
+				if err := json.Unmarshal(line, &ev); err == nil && ev.Seq > sinceSeq {
+					if len(res.Events) >= limit {
+						res.HasMore = true
+						break
+					}
+					res.Events = append(res.Events, ev)
+				}
+			}
 		}
-		var ev LogEvent
-		if err := json.Unmarshal(line, &ev); err != nil {
-			continue
+	nextLine:
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
 		}
-		if ev.Seq <= sinceSeq {
-			continue
-		}
-		if len(res.Events) >= limit {
-			res.HasMore = true
-			break
-		}
-		res.Events = append(res.Events, ev)
-	}
-	if err := sc.Err(); err != nil {
-		return nil, err
 	}
 	return res, nil
 }
@@ -226,21 +238,27 @@ func compactNDJSON(path string, keep int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	lines := bytes.Split(bytes.TrimRight(raw, "\n"), []byte("\n"))
+	trimmed := bytes.TrimRight(raw, "\n")
+	if len(trimmed) == 0 {
+		return 0, nil
+	}
+	lines := bytes.Split(trimmed, []byte("\n"))
 	if len(lines) <= keep {
 		return len(lines), nil
 	}
 	kept := lines[len(lines)-keep:]
 	var out bytes.Buffer
+	written := 0
 	for _, l := range kept {
 		if len(bytes.TrimSpace(l)) == 0 {
 			continue
 		}
 		out.Write(l)
 		out.WriteByte('\n')
+		written++
 	}
-	if err := writeFileAtomic(path, out.Bytes(), 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(path, out.Bytes(), 0o600); err != nil {
 		return 0, err
 	}
-	return len(kept), nil
+	return written, nil
 }

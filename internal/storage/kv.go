@@ -1,12 +1,14 @@
 package storage
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"sort"
@@ -16,10 +18,12 @@ import (
 	"time"
 
 	"github.com/adaex/app-state-syncd/internal/config"
+	"github.com/adaex/app-state-syncd/internal/fsutil"
 )
 
 var (
 	ErrNotFound           = errors.New("not found")
+	ErrNotModified        = errors.New("not modified")
 	ErrPreconditionFailed = errors.New("precondition failed")
 	ErrInvalidKey         = errors.New("invalid identifier")
 )
@@ -43,9 +47,19 @@ type PutOptions struct {
 	MaxSnapshots int
 }
 
+const lockStripes = 64
+
+func stripeIndex(ns, name string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(ns))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(name))
+	return h.Sum32() % lockStripes
+}
+
 type KVStore struct {
 	root  string
-	locks sync.Map // map[string]*sync.Mutex
+	locks [lockStripes]sync.Mutex
 }
 
 func NewKVStore(dataDir string) *KVStore {
@@ -55,13 +69,7 @@ func NewKVStore(dataDir string) *KVStore {
 }
 
 func (s *KVStore) keyLock(ns, key string) *sync.Mutex {
-	k := ns + "/" + key
-	if v, ok := s.locks.Load(k); ok {
-		return v.(*sync.Mutex)
-	}
-	mu := &sync.Mutex{}
-	actual, _ := s.locks.LoadOrStore(k, mu)
-	return actual.(*sync.Mutex)
+	return &s.locks[stripeIndex(ns, key)]
 }
 
 func (s *KVStore) entryDir(ns, key string) (string, error) {
@@ -105,6 +113,12 @@ func (s *KVStore) readCurrentUnlocked(dir string) ([]byte, *KVMeta, error) {
 }
 
 func (s *KVStore) Get(ns, key string) ([]byte, *KVMeta, error) {
+	return s.GetIfModified(ns, key, "")
+}
+
+// GetIfModified returns ErrNotModified with metadata (without reading current.bin)
+// when ifNoneMatch matches the stored entry.
+func (s *KVStore) GetIfModified(ns, key, ifNoneMatch string) ([]byte, *KVMeta, error) {
 	dir, err := s.entryDir(ns, key)
 	if err != nil {
 		return nil, nil, err
@@ -112,6 +126,19 @@ func (s *KVStore) Get(ns, key string) ([]byte, *KVMeta, error) {
 	mu := s.keyLock(ns, key)
 	mu.Lock()
 	defer mu.Unlock()
+
+	if inm := strings.TrimSpace(ifNoneMatch); inm != "" {
+		meta, err := s.readMetaUnlocked(dir)
+		if err != nil {
+			return nil, nil, err
+		}
+		if meta.Deleted {
+			return nil, meta, ErrNotFound
+		}
+		if MatchesCondition(inm, meta) {
+			return nil, meta, ErrNotModified
+		}
+	}
 	return s.readCurrentUnlocked(dir)
 }
 
@@ -174,30 +201,19 @@ func (s *KVStore) Put(ns, key string, data []byte, opts PutOptions) (*KVMeta, []
 	mu.Lock()
 	defer mu.Unlock()
 
-	existingMeta, metaErr := s.readMetaUnlocked(dir)
-	if metaErr != nil && !errors.Is(metaErr, ErrNotFound) {
-		return nil, nil, nil, metaErr
+	existingData, existingMeta, readErr := s.readCurrentUnlocked(dir)
+	if readErr != nil && !errors.Is(readErr, ErrNotFound) {
+		return nil, nil, nil, readErr
 	}
-	hasLive := metaErr == nil && existingMeta != nil && !existingMeta.Deleted
-
-	var existingData []byte
-	if hasLive {
-		existingData, err = os.ReadFile(filepath.Join(dir, "current.bin"))
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, nil, nil, err
-		}
-		if errors.Is(err, os.ErrNotExist) {
-			hasLive = false
-		}
-	}
+	hasLive := readErr == nil
 
 	ifMatch := strings.TrimSpace(opts.IfMatch)
 	ifNoneMatch := strings.TrimSpace(opts.IfNoneMatch)
 
-	if ifNoneMatch == "*" && hasLive {
+	if ifNoneMatch != "" && hasLive && MatchesCondition(ifNoneMatch, existingMeta) {
 		return nil, existingData, existingMeta, ErrPreconditionFailed
 	}
-	if ifMatch != "" && ifMatch != "*" {
+	if ifMatch != "" {
 		if !hasLive || !MatchesCondition(ifMatch, existingMeta) {
 			if hasLive {
 				return nil, existingData, existingMeta, ErrPreconditionFailed
@@ -238,14 +254,14 @@ func (s *KVStore) Put(ns, key string, data []byte, opts PutOptions) (*KVMeta, []
 		UpdatedAt:   now,
 	}
 
-	if err := writeFileAtomic(filepath.Join(dir, "current.bin"), data, 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "current.bin"), data, 0o600); err != nil {
 		return nil, nil, nil, err
 	}
 	metaBytes, err := json.Marshal(newMeta)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "meta.json"), metaBytes, 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "meta.json"), metaBytes, 0o600); err != nil {
 		return nil, nil, nil, err
 	}
 	return newMeta, nil, nil, nil
@@ -273,7 +289,6 @@ func (s *KVStore) Delete(ns, key, ifMatch string, maxSnapshots int) (*KVMeta, []
 		_ = writeGzipSnapshot(filepath.Join(dir, "snapshots"), existingMeta.Revision, existingData, maxSnapshots)
 	}
 
-	_ = os.Remove(filepath.Join(dir, "current.bin"))
 	deletedMeta := &KVMeta{
 		Namespace: ns,
 		Key:       key,
@@ -285,9 +300,10 @@ func (s *KVStore) Delete(ns, key, ifMatch string, maxSnapshots int) (*KVMeta, []
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if err := writeFileAtomic(filepath.Join(dir, "meta.json"), metaBytes, 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(filepath.Join(dir, "meta.json"), metaBytes, 0o600); err != nil {
 		return nil, nil, nil, err
 	}
+	_ = os.Remove(filepath.Join(dir, "current.bin"))
 	return deletedMeta, nil, nil, nil
 }
 
@@ -319,47 +335,19 @@ func writeGzipSnapshot(snapDir string, rev uint64, data []byte, maxKeep int) err
 	if maxKeep <= 0 {
 		return nil
 	}
-	if err := os.MkdirAll(snapDir, 0o700); err != nil {
-		return err
-	}
-	name := fmt.Sprintf("rev-%010d-%d.bin.gz", rev, time.Now().UnixMilli())
-	target := filepath.Join(snapDir, name)
-	tmp, err := os.CreateTemp(snapDir, ".snap-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	gz := gzip.NewWriter(tmp)
+	var compressed bytes.Buffer
+	gz := gzip.NewWriter(&compressed)
 	if _, err := gz.Write(data); err != nil {
 		_ = gz.Close()
-		_ = tmp.Close()
 		return err
 	}
 	if err := gz.Close(); err != nil {
-		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+	name := fmt.Sprintf("rev-%010d-%d.bin.gz", rev, time.Now().UnixMilli())
+	if err := fsutil.WriteFileAtomic(filepath.Join(snapDir, name), compressed.Bytes(), 0o600); err != nil {
 		return err
 	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		return err
-	}
-	cleanup = false
 
 	// Prune old snapshots beyond maxKeep.
 	entries, err := os.ReadDir(snapDir)
@@ -379,43 +367,5 @@ func writeGzipSnapshot(snapDir string, rev uint64, data []byte, maxKeep int) err
 	for _, old := range names[:len(names)-maxKeep] {
 		_ = os.Remove(filepath.Join(snapDir, old))
 	}
-	return nil
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
 	return nil
 }

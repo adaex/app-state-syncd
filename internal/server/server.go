@@ -59,42 +59,37 @@ func (s *Server) Reload(cfg *config.Config) {
 
 func (s *Server) applyConfigLocked(cfg *config.Config) {
 	s.cfg = cfg
-	s.limiter = auth.NewFailLimiter(cfg.AuthFailLimit, time.Duration(cfg.AuthFailWindowS)*time.Second)
+	window := time.Duration(cfg.AuthFailWindowS) * time.Second
+	if s.limiter == nil {
+		s.limiter = auth.NewFailLimiter(cfg.AuthFailLimit, window)
+	} else {
+		s.limiter.Update(cfg.AuthFailLimit, window)
+	}
 	compiled := make(map[string]*compiledProxy, len(cfg.Proxies))
 	for name, pcfg := range cfg.Proxies {
 		target, err := url.Parse(pcfg.Upstream)
 		if err != nil {
 			continue
 		}
-		rp := httputil.NewSingleHostReverseProxy(target)
-		origDirector := rp.Director
 		prefix := "/proxy/" + name
 		strip := pcfg.ShouldStripPrefix()
 		passTok := pcfg.PassThroughToken
-		rp.Director = func(req *http.Request) {
-			if !passTok {
-				req.Header.Del("Authorization")
-			}
-			if strip {
-				trimmed := strings.TrimPrefix(req.URL.Path, prefix)
-				if trimmed == "" {
-					trimmed = "/"
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				if !passTok {
+					pr.Out.Header.Del("Authorization")
 				}
-				req.URL.Path = trimmed
-				if req.URL.RawPath != "" {
-					rt := strings.TrimPrefix(req.URL.RawPath, prefix)
-					if rt == "" {
-						rt = "/"
-					}
-					req.URL.RawPath = rt
+				if strip {
+					stripURLPrefix(pr.Out.URL, prefix)
 				}
-			}
-			origDirector(req)
-			req.Host = target.Host
-		}
-		rp.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
-			s.logger.Printf("proxy %s upstream error: %v", name, err)
-			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "upstream_unavailable"})
+				pr.SetURL(target)
+				pr.SetXForwarded()
+			},
+			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
+				s.logger.Printf("proxy %s upstream error: %v", name, err)
+				setAPIHeaders(w)
+				writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "upstream_unavailable"})
+			},
 		}
 		compiled[name] = &compiledProxy{cfg: pcfg, handler: rp}
 	}
@@ -108,9 +103,6 @@ func (s *Server) snapshot() (*config.Config, *storage.KVStore, *storage.LogStore
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-
 	cfg, kv, logs, limiter, proxies := s.snapshot()
 	ip := auth.ClientIP(r)
 	if limiter.IsBlocked(ip) {
@@ -122,12 +114,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case path == "/v1/health":
+		setAPIHeaders(w)
 		s.handleHealth(w, r, cfg, limiter, ip)
 		return
 	case strings.HasPrefix(path, "/v1/kv/"):
+		setAPIHeaders(w)
 		s.handleKV(w, r, cfg, kv, limiter, ip)
 		return
 	case strings.HasPrefix(path, "/v1/log/"):
+		setAPIHeaders(w)
 		s.handleLog(w, r, cfg, logs, limiter, ip)
 		return
 	case strings.HasPrefix(path, "/proxy/"):
@@ -218,43 +213,60 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request, cfg *config.Co
 	}
 
 	switch r.Method {
-	case http.MethodGet, http.MethodHead:
-		data, meta, err := kv.Get(nsName, key)
+	case http.MethodHead, http.MethodGet:
+		isHead := r.Method == http.MethodHead
+		var (
+			data []byte
+			meta *storage.KVMeta
+			err  error
+		)
+		if isHead {
+			meta, err = kv.Head(nsName, key)
+		} else {
+			data, meta, err = kv.GetIfModified(nsName, key, r.Header.Get("If-None-Match"))
+		}
 		if errors.Is(err, storage.ErrNotFound) {
 			w.Header().Set("X-Error", "not_found")
-			if r.Method == http.MethodHead {
+			if isHead {
 				w.WriteHeader(http.StatusNotFound)
-				return
+			} else {
+				writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "not_found"})
 			}
-			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "not_found"})
+			return
+		}
+		if errors.Is(err, storage.ErrNotModified) {
+			setKVMetaHeaders(w, meta)
+			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 		if err != nil {
-			s.logger.Printf("kv get %s/%s error: %v", nsName, key, err)
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "storage_error"})
+			s.logger.Printf("kv %s %s/%s error: %v", r.Method, nsName, key, err)
+			if isHead {
+				w.WriteHeader(http.StatusInternalServerError)
+			} else {
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "storage_error"})
+			}
 			return
 		}
 		setKVMetaHeaders(w, meta)
-		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && storage.MatchesCondition(inm, meta) {
-			w.WriteHeader(http.StatusNotModified)
+		if isHead {
+			if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" && storage.MatchesCondition(inm, meta) {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", meta.ContentType)
+			w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		w.Header().Set("Content-Type", meta.ContentType)
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			_, _ = w.Write(data)
-		}
+		_, _ = w.Write(data)
 
 	case http.MethodPut:
-		body, err := readBoundedBody(w, r, nsCfg.MaxBodyBytes)
-		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "payload_too_large"})
-				return
-			}
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "read_body_failed"})
+		body, ok := readBoundedBody(w, r, nsCfg.MaxBodyBytes)
+		if !ok {
 			return
 		}
 		ct := strings.TrimSpace(r.Header.Get("Content-Type"))
@@ -268,16 +280,7 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request, cfg *config.Co
 			MaxSnapshots: nsCfg.MaxSnapshots,
 		})
 		if errors.Is(err, storage.ErrPreconditionFailed) {
-			w.Header().Set("X-Error", "precondition_failed")
-			if conflictMeta != nil {
-				setKVMetaHeaders(w, conflictMeta)
-				w.Header().Set("Content-Type", conflictMeta.ContentType)
-				w.Header().Set("Content-Length", strconv.Itoa(len(conflictData)))
-				w.WriteHeader(http.StatusPreconditionFailed)
-				_, _ = w.Write(conflictData)
-				return
-			}
-			writeJSON(w, http.StatusPreconditionFailed, map[string]any{"ok": false, "error": "precondition_failed"})
+			writeConflictResponse(w, conflictData, conflictMeta)
 			return
 		}
 		if err != nil {
@@ -304,15 +307,7 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request, cfg *config.Co
 			return
 		}
 		if errors.Is(err, storage.ErrPreconditionFailed) {
-			w.Header().Set("X-Error", "precondition_failed")
-			if conflictMeta != nil {
-				setKVMetaHeaders(w, conflictMeta)
-				w.Header().Set("Content-Type", conflictMeta.ContentType)
-				w.WriteHeader(http.StatusPreconditionFailed)
-				_, _ = w.Write(conflictData)
-				return
-			}
-			writeJSON(w, http.StatusPreconditionFailed, map[string]any{"ok": false, "error": "precondition_failed"})
+			writeConflictResponse(w, conflictData, conflictMeta)
 			return
 		}
 		if err != nil {
@@ -391,14 +386,8 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request, cfg *config.C
 		})
 
 	case http.MethodPost:
-		body, err := readBoundedBody(w, r, nsCfg.MaxBodyBytes)
-		if err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "payload_too_large"})
-				return
-			}
-			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "read_body_failed"})
+		body, ok := readBoundedBody(w, r, nsCfg.MaxBodyBytes)
+		if !ok {
 			return
 		}
 		payloads, err := parseLogAppendPayload(body)
@@ -440,15 +429,38 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request, proxies map
 	cp.handler.ServeHTTP(w, r)
 }
 
+func stripURLPrefix(u *url.URL, prefix string) {
+	trimmed := strings.TrimPrefix(u.Path, prefix)
+	if trimmed == "" {
+		trimmed = "/"
+	}
+	u.Path = trimmed
+	if u.RawPath == "" {
+		return
+	}
+	if !strings.HasPrefix(u.RawPath, prefix) {
+		u.RawPath = ""
+		return
+	}
+	rt := strings.TrimPrefix(u.RawPath, prefix)
+	if rt == "" {
+		rt = "/"
+	}
+	u.RawPath = rt
+}
+
 func parseLogAppendPayload(body []byte) ([]json.RawMessage, error) {
 	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !json.Valid(trimmed) {
+	if len(trimmed) == 0 {
 		return nil, errors.New("invalid_json")
 	}
 	// Treat {"events": [...]} as a batch envelope only when "events" is the sole top-level key.
 	if trimmed[0] == '{' {
 		var rawMap map[string]json.RawMessage
-		if err := json.Unmarshal(trimmed, &rawMap); err == nil && len(rawMap) == 1 {
+		if err := json.Unmarshal(trimmed, &rawMap); err != nil {
+			return nil, errors.New("invalid_json")
+		}
+		if len(rawMap) == 1 {
 			if evRaw, ok := rawMap["events"]; ok {
 				var list []json.RawMessage
 				if err := json.Unmarshal(evRaw, &list); err == nil {
@@ -459,20 +471,53 @@ func parseLogAppendPayload(body []byte) ([]json.RawMessage, error) {
 				}
 			}
 		}
+		return []json.RawMessage{trimmed}, nil
+	}
+	if !json.Valid(trimmed) {
+		return nil, errors.New("invalid_json")
 	}
 	return []json.RawMessage{trimmed}, nil
 }
 
-func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+func readBoundedBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	defer r.Body.Close()
-	return io.ReadAll(r.Body)
+	body, err := io.ReadAll(r.Body)
+	if err == nil {
+		return body, true
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"ok": false, "error": "payload_too_large"})
+		return nil, false
+	}
+	writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "read_body_failed"})
+	return nil, false
+}
+
+func setAPIHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 }
 
 func setKVMetaHeaders(w http.ResponseWriter, meta *storage.KVMeta) {
 	w.Header().Set("ETag", meta.ETag)
 	w.Header().Set("X-Revision", strconv.FormatUint(meta.Revision, 10))
 	w.Header().Set("X-Updated-At", strconv.FormatInt(meta.UpdatedAt, 10))
+}
+
+func writeConflictResponse(w http.ResponseWriter, conflictData []byte, conflictMeta *storage.KVMeta) {
+	if conflictMeta != nil {
+		w.Header().Set("X-Error", "precondition_failed")
+		setKVMetaHeaders(w, conflictMeta)
+		w.Header().Set("Content-Type", conflictMeta.ContentType)
+		w.Header().Set("Content-Length", strconv.Itoa(len(conflictData)))
+		w.WriteHeader(http.StatusPreconditionFailed)
+		_, _ = w.Write(conflictData)
+		return
+	}
+	w.Header().Set("X-Error", "not_found")
+	writeJSON(w, http.StatusPreconditionFailed, map[string]any{"ok": false, "error": "not_found"})
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -484,6 +529,7 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeStealthNotFound(w http.ResponseWriter) {
+	setAPIHeaders(w)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = w.Write([]byte("404 page not found\n"))

@@ -1,6 +1,6 @@
 # app-state-syncd
 
-零第三方依赖的 Go 轻量多应用 HTTPS 状态同步守护进程，单二进制部署，面向个人多设备状态同步与端口复用。
+零第三方依赖的 Go 轻量多应用 HTTPS 状态同步守护进程，单二进制部署，面向个人多设备状态同步与端口复用
 
 ## 核心能力
 
@@ -27,4 +27,4 @@ app-state-syncd gen-token
 app-state-syncd serve --config /etc/app-state-syncd/config.json
 ```
 
-配置与 `systemd` 单元参考 `deploy/config.example.json` 与 `deploy/app-state-syncd.service`。
+配置与 `systemd` 单元参考 `deploy/config.example.json` 与 `deploy/app-state-syncd.service`

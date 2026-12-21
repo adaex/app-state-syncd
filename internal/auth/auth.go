@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -56,7 +57,6 @@ type FailLimiter struct {
 	mu      sync.Mutex
 	limit   int
 	window  time.Duration
-	nowFn   func() time.Time
 	buckets map[string]*failBucket
 }
 
@@ -70,7 +70,6 @@ func NewFailLimiter(limit int, window time.Duration) *FailLimiter {
 	return &FailLimiter{
 		limit:   limit,
 		window:  window,
-		nowFn:   time.Now,
 		buckets: make(map[string]*failBucket),
 	}
 }
@@ -87,7 +86,7 @@ func (l *FailLimiter) IsBlocked(ip string) bool {
 	if l == nil || ip == "" {
 		return false
 	}
-	now := l.nowFn()
+	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	b, ok := l.buckets[ip]
@@ -101,22 +100,38 @@ func (l *FailLimiter) IsBlocked(ip string) bool {
 	return b.count >= l.limit
 }
 
+func (l *FailLimiter) Update(limit int, window time.Duration) {
+	if l == nil {
+		return
+	}
+	if limit <= 0 {
+		limit = 30
+	}
+	if window <= 0 {
+		window = 5 * time.Minute
+	}
+	l.mu.Lock()
+	l.limit = limit
+	l.window = window
+	l.mu.Unlock()
+}
+
 func (l *FailLimiter) RecordFailure(ip string) {
 	if l == nil || ip == "" {
 		return
 	}
-	now := l.nowFn()
+	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if len(l.buckets) >= maxTrackedIPs {
+	if _, exists := l.buckets[ip]; !exists && len(l.buckets) >= maxTrackedIPs {
 		for k, b := range l.buckets {
 			if now.After(b.resetAt) {
 				delete(l.buckets, k)
 			}
 		}
 		if len(l.buckets) >= maxTrackedIPs {
-			l.buckets = make(map[string]*failBucket)
+			l.evictLowestPriorityLocked(maxTrackedIPs / 8)
 		}
 	}
 
@@ -131,11 +146,40 @@ func (l *FailLimiter) RecordFailure(ip string) {
 	b.count++
 }
 
-func (l *FailLimiter) Reset(ip string) {
-	if l == nil || ip == "" {
+// evictLowestPriorityLocked drops up to n entries, preferring non-blocked IPs
+// with the smallest failure count and earliest expiry so active bans survive IP spray.
+func (l *FailLimiter) evictLowestPriorityLocked(n int) {
+	if n <= 0 || len(l.buckets) == 0 {
 		return
 	}
-	l.mu.Lock()
-	delete(l.buckets, ip)
-	l.mu.Unlock()
+	type candidate struct {
+		ip      string
+		blocked bool
+		count   int
+		resetAt time.Time
+	}
+	cands := make([]candidate, 0, len(l.buckets))
+	for k, b := range l.buckets {
+		cands = append(cands, candidate{
+			ip:      k,
+			blocked: b.count >= l.limit,
+			count:   b.count,
+			resetAt: b.resetAt,
+		})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].blocked != cands[j].blocked {
+			return !cands[i].blocked
+		}
+		if cands[i].count != cands[j].count {
+			return cands[i].count < cands[j].count
+		}
+		return cands[i].resetAt.Before(cands[j].resetAt)
+	})
+	if n > len(cands) {
+		n = len(cands)
+	}
+	for i := 0; i < n; i++ {
+		delete(l.buckets, cands[i].ip)
+	}
 }

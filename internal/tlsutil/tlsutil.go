@@ -17,8 +17,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/adaex/app-state-syncd/internal/fsutil"
 )
 
 // GenerateSelfSignedCert creates an ECDSA P-256 self-signed TLS certificate and key.
@@ -85,10 +87,10 @@ func GenerateSelfSignedCert(certPath, keyPath string, hosts []string, validDays 
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
 
-	if err := writeFileAtomic(certPath, certPEM, 0o644); err != nil {
+	if err := fsutil.WriteFileAtomic(certPath, certPEM, 0o644); err != nil {
 		return "", fmt.Errorf("write cert: %w", err)
 	}
-	if err := writeFileAtomic(keyPath, keyPEM, 0o600); err != nil {
+	if err := fsutil.WriteFileAtomic(keyPath, keyPEM, 0o600); err != nil {
 		return "", fmt.Errorf("write key: %w", err)
 	}
 
@@ -112,54 +114,13 @@ func FingerprintFile(certPath string) (string, error) {
 	return FingerprintDER(block.Bytes), nil
 }
 
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
-}
-
 // CertReloader holds a TLS certificate pair and supports live reload via SIGHUP.
 type CertReloader struct {
-	mu       sync.RWMutex
-	certFile string
-	keyFile  string
-	cert     *tls.Certificate
+	cert atomic.Pointer[tls.Certificate]
 }
 
 func NewCertReloader(certFile, keyFile string) (*CertReloader, error) {
-	cr := &CertReloader{
-		certFile: certFile,
-		keyFile:  keyFile,
-	}
+	cr := &CertReloader{}
 	if err := cr.Reload(certFile, keyFile); err != nil {
 		return nil, err
 	}
@@ -171,18 +132,12 @@ func (cr *CertReloader) Reload(certFile, keyFile string) error {
 	if err != nil {
 		return fmt.Errorf("load tls keypair: %w", err)
 	}
-	cr.mu.Lock()
-	cr.certFile = certFile
-	cr.keyFile = keyFile
-	cr.cert = &pair
-	cr.mu.Unlock()
+	cr.cert.Store(&pair)
 	return nil
 }
 
 func (cr *CertReloader) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
-	cr.mu.RLock()
-	cert := cr.cert
-	cr.mu.RUnlock()
+	cert := cr.cert.Load()
 	if cert == nil {
 		return nil, errors.New("no tls certificate loaded")
 	}

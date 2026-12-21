@@ -28,8 +28,10 @@ func newTestServer(t *testing.T, failLimit int) (*Server, *httptest.Server, *con
 	}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.Header().Set("X-Upstream-Path", r.URL.Path)
 		w.Header().Set("X-Upstream-Auth", r.Header.Get("Authorization"))
+		w.Header().Set("X-Upstream-XFF", r.Header.Get("X-Forwarded-For"))
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("proxied-ok"))
 	}))
@@ -135,6 +137,13 @@ func TestKVEndToEndAndCASConflictPayload(t *testing.T) {
 		t.Fatalf("expected authenticated 404 not_found, got %d err=%q", r.StatusCode, r.Header.Get("X-Error"))
 	}
 
+	// PUT with If-Match on missing key returns 412 with unambiguous X-Error: not_found
+	r = doReq(t, http.MethodPut, url, tok, []byte(`{"ep":0}`), map[string]string{"If-Match": `"1-deadbeef"`})
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusPreconditionFailed || r.Header.Get("X-Error") != "not_found" {
+		t.Fatalf("expected missing-key If-Match 412 not_found, got %d err=%q", r.StatusCode, r.Header.Get("X-Error"))
+	}
+
 	// Create with If-None-Match: *
 	r = doReq(t, http.MethodPut, url, tok, []byte(`{"ep":1}`), map[string]string{
 		"Content-Type":  "application/json",
@@ -154,6 +163,15 @@ func TestKVEndToEndAndCASConflictPayload(t *testing.T) {
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusNotModified {
 		t.Fatalf("expected 304, got %d", r.StatusCode)
+	}
+
+	// HEAD returns metadata headers and Content-Length without body
+	r = doReq(t, http.MethodHead, url, tok, nil, nil)
+	headBody, _ := io.ReadAll(r.Body)
+	_ = r.Body.Close()
+	if r.StatusCode != http.StatusOK || r.Header.Get("ETag") != etag1 || r.Header.Get("Content-Length") != "8" || len(headBody) != 0 {
+		t.Fatalf("unexpected HEAD response: status=%d etag=%q cl=%q bodyLen=%d",
+			r.StatusCode, r.Header.Get("ETag"), r.Header.Get("Content-Length"), len(headBody))
 	}
 
 	// Update with valid If-Match
@@ -218,10 +236,12 @@ func TestLogEndpointsAndBatchSemantics(t *testing.T) {
 }
 
 func TestProxyAndRateLimit(t *testing.T) {
-	_, ts, _ := newTestServer(t, 3)
+	srv, ts, cfg := newTestServer(t, 3)
 
-	// Valid proxy request strips prefix and Authorization header by default
-	r := doReq(t, http.MethodGet, ts.URL+"/proxy/tool/hello/world", "proxy-secret-token-555555", nil, nil)
+	// Valid proxy request strips prefix, Authorization, spoofed XFF, and preserves upstream Cache-Control
+	r := doReq(t, http.MethodGet, ts.URL+"/proxy/tool/hello/world", "proxy-secret-token-555555", nil, map[string]string{
+		"X-Forwarded-For": "1.2.3.4",
+	})
 	body, _ := io.ReadAll(r.Body)
 	_ = r.Body.Close()
 	if r.StatusCode != http.StatusOK || string(body) != "proxied-ok" {
@@ -230,16 +250,24 @@ func TestProxyAndRateLimit(t *testing.T) {
 	if r.Header.Get("X-Upstream-Path") != "/hello/world" || r.Header.Get("X-Upstream-Auth") != "" {
 		t.Fatalf("unexpected proxy headers: path=%q auth=%q", r.Header.Get("X-Upstream-Path"), r.Header.Get("X-Upstream-Auth"))
 	}
+	if strings.Contains(r.Header.Get("X-Upstream-XFF"), "1.2.3.4") {
+		t.Fatalf("spoofed X-Forwarded-For leaked to upstream: %q", r.Header.Get("X-Upstream-XFF"))
+	}
+	if cc := r.Header.Values("Cache-Control"); len(cc) != 1 || cc[0] != "public, max-age=60" {
+		t.Fatalf("proxy polluted upstream Cache-Control: %v", cc)
+	}
 
 	// Exhaust AuthFailLimit (3) with bad tokens, then even valid token gets stealth 404 until window expires
 	for i := 0; i < 3; i++ {
 		bad := doReq(t, http.MethodGet, ts.URL+"/v1/health", "wrong-token-000000000000", nil, nil)
 		_ = bad.Body.Close()
 	}
+	// Reloading config must keep active IP ban intact
+	srv.Reload(cfg)
 	blocked := doReq(t, http.MethodGet, ts.URL+"/v1/health", "alpha-secret-token-123456", nil, nil)
 	_ = blocked.Body.Close()
 	if blocked.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected IP to be rate-limited with 404, got %d", blocked.StatusCode)
+		t.Fatalf("expected IP to stay rate-limited with 404 after Reload, got %d", blocked.StatusCode)
 	}
 }
 

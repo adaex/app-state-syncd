@@ -21,6 +21,11 @@ func TestKVStoreLifecycleCASAndSnapshots(t *testing.T) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
 	}
 
+	// If-Match: * must fail on missing key
+	if _, _, _, err := kv.Put("app1", "state", []byte(`{"v":0}`), PutOptions{IfMatch: "*"}); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("expected If-Match:* on missing key to fail with ErrPreconditionFailed, got %v", err)
+	}
+
 	// Initial create with If-None-Match: *
 	m1, _, _, err := kv.Put("app1", "state", []byte(`{"v":1}`), PutOptions{
 		IfNoneMatch:  "*",

@@ -140,9 +140,16 @@ func runServe(args []string) error {
 					logger.Printf("reload failed (config): %v", err)
 					continue
 				}
+				if err := os.MkdirAll(nextCfg.DataDir, 0o700); err != nil {
+					logger.Printf("reload failed (data_dir): %v", err)
+					continue
+				}
 				if err := certReloader.Reload(nextCfg.TLS.CertFile, nextCfg.TLS.KeyFile); err != nil {
 					logger.Printf("reload failed (tls): %v", err)
 					continue
+				}
+				if nextCfg.Listen != cfg.Listen {
+					logger.Printf("warning: listen address change (%s -> %s) requires restart", cfg.Listen, nextCfg.Listen)
 				}
 				handler.Reload(nextCfg)
 				nextFP, _ := tlsutil.FingerprintFile(nextCfg.TLS.CertFile)
